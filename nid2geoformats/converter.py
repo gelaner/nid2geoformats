@@ -13,7 +13,7 @@ from shapely.geometry import MultiLineString, MultiPoint, MultiPolygon
 from tqdm import tqdm
 
 from .config import TARGET_CRS
-from .processor import read_zip
+from .processor import ReadError, read_zip
 from .writers import PostgisParams, Writer, make_writer
 
 log = logging.getLogger(__name__)
@@ -72,10 +72,12 @@ def drop_duplicates(gdf: gpd.GeoDataFrame, label: str) -> gpd.GeoDataFrame:
     return gdf
 
 
-def collect_dataset(zip_files: list[Path], workers: int, desc: str) -> dict[str, list[gpd.GeoDataFrame]]:
+def collect_dataset(
+    zip_files: list[Path], workers: int, desc: str, errors: list[ReadError] | None = None
+) -> dict[str, list[gpd.GeoDataFrame]]:
     aggregated: dict[str, list[gpd.GeoDataFrame]] = defaultdict(list)
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(read_zip, z) for z in zip_files]
+        futures = [executor.submit(read_zip, z, errors) for z in zip_files]
         for future in tqdm(as_completed(futures), total=len(futures), desc=desc):
             for geometry, gdf in future.result():
                 aggregated[geometry].append(gdf)
@@ -91,12 +93,17 @@ def convert_data(
     pg: PostgisParams | None = None,
     writer: Writer | None = None,
     make_valid: bool = False,
-) -> None:
+    allow_errors: bool = False,
+) -> list[ReadError]:
     """Przetwarza wszystkie katalogi z ZIP-ami w `indir` i zapisuje je do `outdir` (lub PostGIS).
 
     Struktura wyjścia odzwierciedla wejście, np. data/raw/wojewodztwa/ZEN/*.zip ->
     data/processed/wojewodztwa/ZEN_area.parquet.
+
+    Zbiór, w którym nie udało się odczytać choćby jednej warstwy, nie jest zapisywany (niepełne dane),
+    chyba że allow_errors=True. Zwraca listę błędów odczytu (pusta = sukces).
     """
+    all_errors: list[ReadError] = []
     indir = Path(indir)
     writer = writer or make_writer(format, outdir, pg)
     try:
@@ -107,7 +114,14 @@ def convert_data(
             dataset = ds_dir.name
             group = ds_dir.parent.relative_to(indir)
             zips = sorted(ds_dir.glob("*.zip"))
-            aggregated = collect_dataset(zips, workers, f"{group.as_posix()}/{dataset}".lstrip("./"))
+            label = f"{group.as_posix()}/{dataset}".lstrip("./")
+            errors: list[ReadError] = []
+            aggregated = collect_dataset(zips, workers, label, errors)
+            all_errors += errors
+            if errors and not allow_errors:
+                log.error("%s: %d błędów odczytu - zbiór NIE został zapisany (dane byłyby niepełne); "
+                          "użyj --allow-errors, aby zapisać to, co udało się odczytać", label, len(errors))
+                continue
             for geometry, frames in sorted(aggregated.items()):
                 gdf = merge_frames(frames)
                 if dedupe:
@@ -116,3 +130,6 @@ def convert_data(
                 writer.write(gdf, group, dataset, geometry)
     finally:
         writer.close()
+    if all_errors:
+        log.error("Błędy odczytu (%d):\n  %s", len(all_errors), "\n  ".join(map(str, all_errors)))
+    return all_errors

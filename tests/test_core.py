@@ -169,3 +169,67 @@ def test_merge_frames_promotes_to_multi_and_validity(caplog):
     out = check_validity(m, "t")
     assert "1 niepoprawnych" in caplog.text and not out.is_valid.all()
     assert check_validity(m, "t", make_valid=True).is_valid.all()
+
+
+def _patch_dbf(zip_path: Path, old: bytes, new: bytes, drop_cpg: bool = False) -> None:
+    """Podmienia bajty w pliku .dbf wewnątrz archiwum (symulacja danych NID)."""
+    with zipfile.ZipFile(zip_path) as z:
+        items = {n: z.read(n) for n in z.namelist()}
+    with zipfile.ZipFile(zip_path, "w") as z:
+        for name, data in items.items():
+            if drop_cpg and name.lower().endswith(".cpg"):
+                continue
+            if name.lower().endswith(".dbf"):
+                assert old in data and len(old) == len(new)
+                data = data.replace(old, new)
+            z.writestr(name, data)
+
+
+def test_decode_truncated():
+    from nid2geoformats.processor import decode_truncated
+    assert decode_truncated("żółw".encode(), "utf-8") == ("żółw", False)
+    assert decode_truncated("ab".encode() + "ż".encode()[:1], "utf-8") == ("ab", True)
+    with pytest.raises(UnicodeDecodeError):
+        decode_truncated(b"a\xc5zb", "utf-8")  # błąd w środku tekstu - nie ucięcie
+
+
+def test_read_zip_tolerates_utf8_truncated_at_field_end(tmp_path):
+    # NID ucina pola na 254 bajtach w środku znaku UTF-8 (np. ZRN_12_Areal, pole WYKAZ_DOKU)
+    gdf = sample(ids=["a", "b"])
+    gdf["OPIS"] = ["zwykły", "xyżz"]
+    z = make_nid_zip(tmp_path / "ZRN_12.zip", "ZRN_12_Areal", gdf)
+    _patch_dbf(z, "xyżz".encode(), b"xy\xc5  ")
+    errors = []
+    [(_, out)] = read_zip(z, errors)
+    assert errors == []
+    assert list(out["OPIS"]) == ["zwykły", "xy"]
+    assert list(out["NAZWA"]) == ["kościół", "dwór żółty"]
+
+
+def test_read_zip_without_cpg_falls_back_to_cp1250(tmp_path):
+    gdf = sample(ids=["a"])
+    gdf["NAZWA"] = ["żółw"]
+    z = make_nid_zip(tmp_path / "0201011.zip", "x_ZEN_point_A", gdf)
+    _patch_dbf(z, "żółw".encode(), "żółw".encode("cp1250") + b"   ", drop_cpg=True)
+    [(_, out)] = read_zip(z)
+    assert list(out["NAZWA"]) == ["żółw"]
+
+
+def test_read_zip_reports_bad_archive(tmp_path):
+    bad = tmp_path / "0201011.zip"
+    bad.write_bytes(b"to nie jest zip")
+    errors = []
+    assert read_zip(bad, errors) == []
+    assert len(errors) == 1 and errors[0].layer == ""
+
+
+def test_convert_skips_dataset_with_read_errors(tmp_path):
+    raw = tmp_path / "raw" / "wojewodztwa" / "ZEN"
+    raw.mkdir(parents=True)
+    make_nid_zip(raw / "02.zip", "x_ZEN_point_A", sample())
+    (raw / "04.zip").write_bytes(b"uszkodzony")
+    errors = convert_data(tmp_path / "raw", tmp_path / "pq", "parquet")
+    assert len(errors) == 1
+    assert not (tmp_path / "pq" / "wojewodztwa" / "ZEN_point.parquet").exists()
+    assert len(convert_data(tmp_path / "raw", tmp_path / "pq", "parquet", allow_errors=True)) == 1
+    assert len(gpd.read_parquet(tmp_path / "pq" / "wojewodztwa" / "ZEN_point.parquet")) == 2

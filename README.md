@@ -64,7 +64,7 @@ nid2geoformats convert --indir data/raw --format postgis --schema zabytki      #
 | `units` | Aktualizuje `jednostki_gminy.tsv` z PRG (WFS GUGiK, ok. 180 MB). Potrzebne po zmianach podziału administracyjnego (np. 1.01.2026 r. sześć gmin uzyskało status miejsko-wiejski). |
 | `wms-test` | Sprawdza ważność `sid` i wypisuje warstwy usługi WMS. |
 
-Każda paczka daje do trzech warstw: `area`, `line`, `point` (geometrie ujednolicone do typów Multi*). Niepoprawne geometrie ze źródła są zgłaszane w logu; `--make-valid` je naprawia. Do danych dodawana jest kolumna `nid_jednostka` (nazwa paczki źródłowej). Układ współrzędnych: **EPSG:2180** (PUWG 1992).
+Każda paczka daje do trzech warstw: `area`, `line`, `point` (geometrie ujednolicone do typów Multi*). Niepoprawne geometrie ze źródła są zgłaszane w logu; `--make-valid` je naprawia. Jeśli którejś warstwy nie da się odczytać, zbiór nie jest zapisywany (zamiast niepełnych danych), a komenda kończy się kodem 1 z listą błędów; `--allow-errors` zapisuje to, co udało się odczytać. Wartości tekstowe ucięte przez NID w środku polskiego znaku (limit 254 bajtów pola DBF) są przycinane do ostatniego pełnego znaku. Do danych dodawana jest kolumna `nid_jednostka` (nazwa paczki źródłowej). Układ współrzędnych: **EPSG:2180** (PUWG 1992).
 
 ---
 
@@ -79,7 +79,7 @@ initialize_offline("jednostki_wojewodztwa.tsv", "archiwa_wojewodztwa.tsv", level
 fetch_archives("archiwa_wojewodztwa.tsv", "data/raw")
 fetch_static("data/raw")
 
-convert_data("data/raw", "data/processed", "parquet")
+errors = convert_data("data/raw", "data/processed", "parquet")   # lista błędów odczytu (pusta = OK)
 ```
 
 PostGIS:

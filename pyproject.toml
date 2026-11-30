@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nid2geoformats"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pobieranie i konwersja danych przestrzennych Narodowego Instytutu Dziedzictwa (NID) do GeoParquet, GeoPackage i PostGIS."
 readme = "README.md"
 license = { file = "LICENSE" }
