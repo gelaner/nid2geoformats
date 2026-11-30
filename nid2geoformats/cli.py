@@ -7,7 +7,15 @@ import logging
 import sys
 from pathlib import Path
 
-from .config import DEFAULT_LEVEL, LEVELS, STATIC_SOURCES, UNITS_FILES, get_session_id, load_dotenv_if_present
+from .config import (
+    DEFAULT_LEVEL,
+    LEVELS,
+    REGISTERS,
+    STATIC_SOURCES,
+    UNITS_FILES,
+    get_session_id,
+    load_dotenv_if_present,
+)
 from .writers import FORMATS, PostgisParams
 
 
@@ -69,6 +77,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-errors", action="store_true",
                    help="Zapisz zbiory mimo błędów odczytu części warstw (domyślnie takie zbiory są pomijane).")
     _add_pg_args(p)
+
+    p = sub.add_parser("check", help="Sprawdza pobrane paczki: czy są kompletne, puste lub uszkodzone.",
+                       description="Statusy: OK, PUSTA (wszystkie warstwy bez obiektów), BRAK_SHP, USZKODZONY_ZIP, "
+                                   "BLAD_ODCZYTU, BRAK_PLIKU (jest na liście archiwów, ale nie został pobrany).")
+    p.add_argument("--indir", type=Path, default=Path("data/raw"), help="Katalog z pobranymi plikami ZIP.")
+    p.add_argument("--list", type=Path, action="append", dest="lists",
+                   help="Lista archiwów (TSV z init) do sprawdzenia kompletności pobrania; można podać kilka razy.")
+    p.add_argument("--deep", action="store_true",
+                   help="Odczytaj każdą warstwę w całości (wolniej; wykrywa np. błędy kodowania znaków).")
+    p.add_argument("--output", type=Path, default=Path("data/raport_paczek.tsv"), help="Raport TSV.")
+    p.add_argument("--workers", type=int, default=4)
+
+    p = sub.add_parser("compare", help="Porównuje paczki wojewódzkie z gminnymi.",
+                       description="Dopasowuje obiekty po INSPIRE_ID i zapisuje podsumowanie.tsv oraz roznice.gpkg. "
+                                   "Porównywane są tylko województwa obecne na obu poziomach.")
+    p.add_argument("--woj", type=Path, default=Path("data/raw/wojewodztwa"), help="Katalog paczek wojewódzkich.")
+    p.add_argument("--gminy", type=Path, default=Path("data/raw/gminy"), help="Katalog paczek gminnych.")
+    p.add_argument("--register", choices=REGISTERS, action="append", dest="registers",
+                   help="Rejestr do porównania (domyślnie wszystkie); można podać kilka razy.")
+    p.add_argument("--woj-code", action="append", dest="voivodeships",
+                   help="Kod TERYT województwa, np. 16 (domyślnie wszystkie wspólne); można podać kilka razy.")
+    p.add_argument("--prg", type=Path, default=Path("data/prg/A05_jednostki_ewidencyjne.gml"),
+                   help="Granice jednostek z PRG (pobiera je komenda units) - do kolumn jednostka_prg i poza_gminami.")
+    p.add_argument("--list", type=Path, default=Path("archiwa_gminy.tsv"), dest="gminy_list",
+                   help="Lista archiwów gminnych - do sprawdzenia, czy pobrano wszystkie paczki gminne.")
+    p.add_argument("--tolerance", type=float, default=0.01, help="Tolerancja porównania wierzchołków (m).")
+    p.add_argument("--outdir", type=Path, default=Path("data/porownanie"))
+    p.add_argument("--workers", type=int, default=4)
     return parser
 
 
@@ -138,6 +174,28 @@ def main(argv: list[str] | None = None) -> int:
                               dedupe=not args.no_dedupe, writer=writer, make_valid=args.make_valid,
                               allow_errors=args.allow_errors)
         return 1 if errors else 0
+
+    if args.command == "check":
+        from .checker import FAILED, check_packages, summarize, write_report
+        results = check_packages(args.indir, args.lists, deep=args.deep, workers=args.workers)
+        if not results:
+            logging.warning("Nie znaleziono plików ZIP w %s", args.indir)
+            return 1
+        print(summarize(results), flush=True)
+        logging.info("Raport: %s", write_report(results, args.output))
+        return 1 if any(r.status in FAILED for r in results) else 0
+
+    if args.command == "compare":
+        from .compare import CompareError, compare_levels, format_summary
+        try:
+            summary = compare_levels(args.woj, args.gminy, args.outdir, args.registers, args.voivodeships,
+                                     args.prg, args.gminy_list, workers=args.workers, tolerance=args.tolerance)
+        except CompareError as e:
+            logging.error(str(e))
+            return 1
+        print(format_summary(summary), flush=True)
+        logging.info("Wyniki: %s", args.outdir)
+        return 0
 
     parser.print_help()
     return 0

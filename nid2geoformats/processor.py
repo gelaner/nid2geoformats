@@ -23,7 +23,7 @@ _GEOM_TOKENS = {
     "point": "point",
 }
 _TOKEN_SPLIT = re.compile(r"[_\-.]")
-_GEOM_FROM_TYPE = {"Polygon": "area", "MultiPolygon": "area", "LineString": "line",
+GEOM_FROM_TYPE = {"Polygon": "area", "MultiPolygon": "area", "LineString": "line",
                    "MultiLineString": "line", "Point": "point", "MultiPoint": "point"}
 
 _TARGET = CRS.from_user_input(TARGET_CRS)
@@ -34,7 +34,7 @@ def geometry_key(shp_name: str, gdf: gpd.GeoDataFrame | None = None) -> str:
         if token in _GEOM_TOKENS:
             return _GEOM_TOKENS[token]
     if gdf is not None and len(gdf):
-        return _GEOM_FROM_TYPE.get(gdf.geom_type.dropna().iloc[0], "other")
+        return GEOM_FROM_TYPE.get(gdf.geom_type.dropna().iloc[0], "other")
     return "other"
 
 
