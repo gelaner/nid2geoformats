@@ -66,6 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--no-dedupe", action="store_true", help="Nie usuwaj obiektów powtórzonych w paczkach.")
     p.add_argument("--make-valid", action="store_true", help="Napraw niepoprawne geometrie (make_valid).")
+    p.add_argument("--allow-errors", action="store_true",
+                   help="Zapisz zbiory mimo błędów odczytu części warstw (domyślnie takie zbiory są pomijane).")
     _add_pg_args(p)
     return parser
 
@@ -132,9 +134,10 @@ def main(argv: list[str] | None = None) -> int:
             pg = PostgisParams.from_env(host=args.host, port=args.port, user=args.user, password=args.password,
                                         database=args.database, schema=args.schema)
             writer = PostgisWriter(pg, if_exists=args.if_exists)
-        convert_data(args.indir, args.outdir, args.format, workers=args.workers, dedupe=not args.no_dedupe,
-                     writer=writer, make_valid=args.make_valid)
-        return 0
+        errors = convert_data(args.indir, args.outdir, args.format, workers=args.workers,
+                              dedupe=not args.no_dedupe, writer=writer, make_valid=args.make_valid,
+                              allow_errors=args.allow_errors)
+        return 1 if errors else 0
 
     parser.print_help()
     return 0
