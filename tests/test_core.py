@@ -158,6 +158,7 @@ def test_build_link():
 
 def test_merge_frames_promotes_to_multi_and_validity(caplog):
     from shapely.geometry import MultiPolygon
+
     from nid2geoformats.converter import check_validity, merge_frames
     sq = Polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
     bow = Polygon([(0, 0), (1, 1), (1, 0), (0, 1)])  # samoprzecięcie
@@ -188,7 +189,7 @@ def _patch_dbf(zip_path: Path, old: bytes, new: bytes, drop_cpg: bool = False) -
 def test_decode_truncated():
     from nid2geoformats.processor import decode_truncated
     assert decode_truncated("żółw".encode(), "utf-8") == ("żółw", False)
-    assert decode_truncated("ab".encode() + "ż".encode()[:1], "utf-8") == ("ab", True)
+    assert decode_truncated(b"ab" + "ż".encode()[:1], "utf-8") == ("ab", True)
     with pytest.raises(UnicodeDecodeError):
         decode_truncated(b"a\xc5zb", "utf-8")  # błąd w środku tekstu - nie ucięcie
 
@@ -233,3 +234,91 @@ def test_convert_skips_dataset_with_read_errors(tmp_path):
     assert not (tmp_path / "pq" / "wojewodztwa" / "ZEN_point.parquet").exists()
     assert len(convert_data(tmp_path / "raw", tmp_path / "pq", "parquet", allow_errors=True)) == 1
     assert len(gpd.read_parquet(tmp_path / "pq" / "wojewodztwa" / "ZEN_point.parquet")) == 2
+
+
+# --- check -------------------------------------------------------------------------------------------------
+
+def test_check_statuses(tmp_path):
+    from nid2geoformats.checker import BAD_ZIP, EMPTY, MISSING, NO_SHP, OK, check_packages
+    d = tmp_path / "raw" / "gminy" / "ZRA"
+    d.mkdir(parents=True)
+    make_nid_zip(d / "0201011.zip", "rej_archeo_point_0201011", sample())
+    make_nid_zip(d / "0201022.zip", "rej_archeo_point_0201022", sample().iloc[:0])
+    (d / "0201033.zip").write_bytes(b"uszkodzony")
+    with zipfile.ZipFile(d / "0201044.zip", "w") as z:
+        z.writestr("opis.txt", "brak warstw")
+    lst = tmp_path / "archiwa.tsv"
+    lst.write_text("poziom\tJPT_KOD_JE\ttyp_rejestru\tlink_do_pobrania\n"
+                   "gminy\t020101_1\tZRA\thttps://x/dane/ZRA/0201011.zip\n"
+                   "gminy\t020105_5\tZRA\thttps://x/dane/ZRA/0201055.zip\n", encoding="utf-8")
+    res = {r.paczka: r for r in check_packages(tmp_path / "raw", [lst])}
+    assert res["0201011"].status == OK and res["0201011"].obiekty == 2 and res["0201011"].warstwy == {"point": 2}
+    assert res["0201022"].status == EMPTY
+    assert res["0201033"].status == BAD_ZIP
+    assert res["0201044"].status == NO_SHP
+    assert res["0201055"].status == MISSING
+    assert (res["0201011"].poziom, res["0201011"].rejestr) == ("gminy", "ZRA")
+
+
+def test_check_deep_detects_read_errors(tmp_path):
+    from nid2geoformats.checker import OK, READ_ERROR, inspect_zip
+    z = make_nid_zip(tmp_path / "ZRN_12.zip", "ZRN_12_Areal", sample())
+    _patch_dbf(z, "kościół".encode(), b"ko\xc5zci\xc3\xb3\xc5\x82")  # niepoprawny UTF-8 w środku tekstu
+    assert inspect_zip(z).status == OK  # nagłówki są poprawne
+    assert inspect_zip(z, deep=True).status == READ_ERROR
+
+
+# --- compare -----------------------------------------------------------------------------------------------
+
+def _layer(ids, xs, names=None):
+    return gpd.GeoDataFrame({"INSPIRE_ID": ids, "NAZWA": names or ["a"] * len(ids)},
+                            geometry=[Point(x, 400000) for x in xs], crs=None)
+
+
+def test_voivodeship_of():
+    from nid2geoformats.compare import voivodeship_of
+    assert voivodeship_of("ZRN_16") == "16"
+    assert voivodeship_of("1601011") == "16"
+    assert voivodeship_of("PomnikiHistorii") == ""
+
+
+def test_compare_frames_classes():
+    from nid2geoformats.compare import compare_frames
+    w = _layer(["same", "geom", "attr", "onlyw"], [1, 2, 3, 4]).set_crs(2180)
+    g = _layer(["same", "geom", "attr", "onlyg"], [1, 2.5, 3, 5], ["a", "a", "b", "a"]).set_crs(2180)
+    g["TERYT_GM"] = "1601011"  # kolumna tylko w paczkach gminnych - ignorowana
+    w["nid_jednostka"], g["nid_jednostka"] = "ZRN_16", "1601011"
+    classes, diffs = compare_frames(w, g)
+    assert classes.to_dict() == {"same": "wspolny", "geom": "rozna_geometria", "attr": "rozne_atrybuty",
+                                 "onlyw": "tylko_wojewodztwa", "onlyg": "tylko_gminy"}
+    attr = diffs[diffs["klucz"] == "attr"]
+    assert set(attr["zrodlo"]) == {"wojewodztwa", "gminy"} and set(attr["rozne_kolumny"]) == {"NAZWA"}
+    assert "same" not in set(diffs["klucz"])
+
+
+def test_compare_levels_with_prg_and_missing_packages(tmp_path):
+    from shapely.geometry import box
+
+    from nid2geoformats.compare import compare_levels
+    raw = tmp_path / "raw"
+    (raw / "wojewodztwa" / "ZRN").mkdir(parents=True)
+    (raw / "gminy" / "ZRN").mkdir(parents=True)
+    # województwo 16: obiekt wspólny, obiekt na morzu (poza gminami) i obiekt z gminy, której nie pobrano
+    make_nid_zip(raw / "wojewodztwa" / "ZRN" / "ZRN_16.zip", "ZRN_16_Point",
+                 _layer(["wsp", "morze", "brak"], [500010, 500500, 500150]))
+    make_nid_zip(raw / "gminy" / "ZRN" / "1601011.zip", "rej_nieruchome_point_1601011", _layer(["wsp"], [500010]))
+    prg = tmp_path / "prg.gpkg"
+    gpd.GeoDataFrame({"JPT_KOD_JE": ["160101_1", "160102_2"]},
+                     geometry=[box(500000, 399000, 500100, 401000), box(500100, 399000, 500200, 401000)],
+                     crs="EPSG:2180").to_file(prg)
+    lst = tmp_path / "archiwa_gminy.tsv"
+    lst.write_text("poziom\tJPT_KOD_JE\ttyp_rejestru\tlink_do_pobrania\n"
+                   "gminy\t160101_1\tZRN\thttps://x/dane/ZRN/1601011.zip\n"
+                   "gminy\t160102_2\tZRN\thttps://x/dane/ZRN/1601022.zip\n", encoding="utf-8")
+    summary = compare_levels(raw / "wojewodztwa", raw / "gminy", tmp_path / "out", prg_path=prg, gminy_list=lst)
+    row = summary.iloc[0].to_dict()
+    assert row["wspolny"] == 1 and row["tylko_wojewodztwa"] == 2
+    assert row["tylko_wojewodztwa_poza_gminami"] == 1 and row["brak_paczek_gminnych"] == 1
+    diffs = gpd.read_file(tmp_path / "out" / "roznice.gpkg", layer="ZRN_point").set_index("klucz")
+    assert bool(diffs.loc["morze", "poza_gminami"]) and diffs.loc["brak", "jednostka_prg"] == "1601022"
+    assert (tmp_path / "out" / "podsumowanie.tsv").exists()
